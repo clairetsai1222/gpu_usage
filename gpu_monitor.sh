@@ -1,207 +1,343 @@
 #!/bin/bash
 
-# 配置
 LOG_DIR="log"
-LOG_FILE="$LOG_DIR/gpu_usage_$(date +%Y%m%d).log"
 SUMMARY_LOG="$LOG_DIR/gpu_daily_summary.log"
-INTERVAL=10
-GPU_BURNER_SCRIPT="gpu_burner.py" # 替换为gpu_burner.py的实际路径
+INTERVAL=5
+GPU_BURNER_SCRIPT="gpu_burner.py"
 GPU_BURNER_PID_FILE="$LOG_DIR/gpu_burner.pid"
-LAST_GPU_INDEX=$(( $(nvidia-smi --query-gpu=count --format=csv,noheader,nounits | tail -n 1) - 1 ))
+CONDA_ENV_NAME="/inspire/hdd/project/emotionalcomputing/liujiali-253208120279/DepthNav/.conda_env/geotrain"
+RESTRICTED_START_HOUR=18
+RESTRICTED_END_HOUR=21
+BURNER_TARGET_UTILIZATION=80
+BURNER_POLL_SECONDS=2.0
+BURNER_STOP_UTILIZATION_THRESHOLD=90
+BURNER_STOP_MEMORY_THRESHOLD_MIB=64
 
-# >>>>>> 指定你的 Conda 环境名称 <<<<<<
-CONDA_ENV_NAME="torch" # 请将此替换为你的 Conda 环境名称
-
-# >>>>>> 禁用时间段配置 <<<<<<
-RESTRICTED_START_HOUR=18  # 禁用开始时间（24小时制）
-RESTRICTED_END_HOUR=21    # 禁用结束时间（24小时制）
-
-# 确保日志目录存在
 mkdir -p "$LOG_DIR"
 
-# 获取当前日期，用于每日统计
 CURRENT_DATE=$(date +%Y%m%d)
+LOG_FILE="$LOG_DIR/gpu_usage_${CURRENT_DATE}.log"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# 初始化今日GPU使用时长 (单位：秒)
-GPU_USED_TODAY_SECONDS=0
+trim() {
+    local value="$*"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
 
-# 函数：启动GPU占用程序
-start_gpu_burner() {
+log_message() {
+    echo "$(date '+%F %T'): $*" | tee -a "$LOG_FILE"
+}
+
+require_command() {
+    local command_name="$1"
+    if ! command -v "$command_name" >/dev/null 2>&1; then
+        log_message "ERROR: required command '$command_name' is not available."
+        exit 1
+    fi
+}
+
+read_burner_pid() {
     if [ ! -f "$GPU_BURNER_PID_FILE" ]; then
-        echo "$(date): Starting GPU burner on GPU $LAST_GPU_INDEX using Conda env: $CONDA_ENV_NAME..." | tee -a "$LOG_FILE"
-
-        # 检查conda环境是否存在
-        if ! conda env list | grep -q "^$CONDA_ENV_NAME "; then
-            echo "$(date): ERROR: Conda environment '$CONDA_ENV_NAME' not found. Please check your conda environment configuration." | tee -a "$LOG_FILE"
-            echo "$(date): Available environments:" | tee -a "$LOG_FILE"
-            conda env list | tee -a "$LOG_FILE"
-            return 1
-        fi
-        
-        # 测试conda环境是否能正常运行Python
-        if ! conda run -n "$CONDA_ENV_NAME" python --version > /dev/null 2>&1; then
-            echo "$(date): ERROR: Cannot run Python in conda environment '$CONDA_ENV_NAME'. Environment may be corrupted." | tee -a "$LOG_FILE"
-            return 1
-        fi
-        
-        # 测试conda环境是否能导入torch
-        if ! conda run -n "$CONDA_ENV_NAME" python -c "import torch; print('PyTorch version:', torch.__version__)" > /dev/null 2>&1; then
-            echo "$(date): ERROR: Cannot import torch in conda environment '$CONDA_ENV_NAME'. PyTorch may not be installed." | tee -a "$LOG_FILE"
-            echo "$(date): Please install PyTorch in the '$CONDA_ENV_NAME' environment." | tee -a "$LOG_FILE"
-            return 1
-        fi
-        
-        # 测试CUDA是否可用
-        if ! conda run -n "$CONDA_ENV_NAME" python -c "import torch; print('CUDA available:', torch.cuda.is_available())" > /dev/null 2>&1; then
-            echo "$(date): WARNING: CUDA may not be available in conda environment '$CONDA_ENV_NAME'." | tee -a "$LOG_FILE"
-        fi
-        
-        # 将 PID 文件路径作为第二个参数传递给 Python 脚本
-        # nohup 让程序在后台运行，> /dev/null 2>&1 隐藏输出
-        nohup conda run -n "$CONDA_ENV_NAME" python "$GPU_BURNER_SCRIPT" "$LAST_GPU_INDEX" "$GPU_BURNER_PID_FILE" > /dev/null 2>&1 &
-        
-        # 等待一小段时间，确保Python进程有时间写入PID文件
-        sleep 5
-
-        # 直接从 PID 文件中读取进程号
-        if [ -f "$GPU_BURNER_PID_FILE" ]; then
-            BURNER_PID=$(cat "$GPU_BURNER_PID_FILE")
-            # 再次检查 PID 是否真实存在，防止读取到旧的或不正确的PID
-            if ps -p "$BURNER_PID" > /dev/null; then
-                echo "$(date): GPU burner started with actual Python PID $BURNER_PID" | tee -a "$LOG_FILE"
-            else
-                echo "$(date): ERROR: PID file contains $BURNER_PID, but process not found. Script might not have started correctly." | tee -a "$LOG_FILE"
-                rm "$GPU_BURNER_PID_FILE" # 清理无效的PID文件
-            fi
-        else
-            echo "$(date): ERROR: PID file ($GPU_BURNER_PID_FILE) not created. Script might not have started correctly." | tee -a "$LOG_FILE"
-        fi
-    else
-        echo "$(date): GPU burner is already running (PID $(cat "$GPU_BURNER_PID_FILE"))" | tee -a "$LOG_FILE"
+        return 1
     fi
+
+    local burner_pid
+    burner_pid=$(tr -d '[:space:]' < "$GPU_BURNER_PID_FILE")
+    if [[ ! "$burner_pid" =~ ^[0-9]+$ ]]; then
+        log_message "WARNING: invalid burner PID file content, cleaning up."
+        rm -f "$GPU_BURNER_PID_FILE"
+        return 1
+    fi
+
+    if ! ps -p "$burner_pid" >/dev/null 2>&1; then
+        log_message "WARNING: stale burner PID $burner_pid detected, cleaning up."
+        rm -f "$GPU_BURNER_PID_FILE"
+        return 1
+    fi
+
+    printf '%s' "$burner_pid"
+    return 0
 }
 
-# 函数：停止GPU占用程序
-stop_gpu_burner() {
-    if [ -f "$GPU_BURNER_PID_FILE" ]; then
-        PID=$(cat "$GPU_BURNER_PID_FILE")
-        if ps -p $PID > /dev/null; then
-            echo "$(date): Stopping GPU burner (PID $PID)..." | tee -a "$LOG_FILE"
-            kill $PID
-            rm "$GPU_BURNER_PID_FILE"
-            echo "$(date): GPU burner stopped." | tee -a "$LOG_FILE"
-        else
-            echo "$(date): GPU burner PID file found, but process $PID not running. Cleaning up." | tee -a "$LOG_FILE"
-            rm "$GPU_BURNER_PID_FILE"
-        fi
+refresh_gpu_metadata() {
+    mapfile -t GPU_LINES < <(nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null)
+    if [ "${#GPU_LINES[@]}" -eq 0 ]; then
+        log_message "ERROR: unable to read GPU information from nvidia-smi."
+        return 1
     fi
+
+    GPU_COUNT="${#GPU_LINES[@]}"
+    LAST_GPU_INDEX=$((GPU_COUNT - 1))
+    return 0
 }
 
-# 函数：检查是否在暂停时间段内
+get_compute_app_lines() {
+    APP_LINES=()
+    while IFS= read -r app_line; do
+        if [ -n "$(trim "$app_line")" ] && [[ "$app_line" != *"No running compute processes found"* ]]; then
+            APP_LINES+=("$app_line")
+        fi
+    done < <(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null)
+}
+
 is_restricted_time() {
-    local current_hour=$(date +%H)
-    if [ "$current_hour" -ge "$RESTRICTED_START_HOUR" ] && [ "$current_hour" -lt "$RESTRICTED_END_HOUR" ]; then
-        return 0  # 在限制时间内，返回true
+    local current_hour
+    current_hour=$(date +%H)
+    if [ "$RESTRICTED_START_HOUR" -le "$RESTRICTED_END_HOUR" ]; then
+        [ "$current_hour" -ge "$RESTRICTED_START_HOUR" ] && [ "$current_hour" -lt "$RESTRICTED_END_HOUR" ]
     else
-        return 1  # 不在限制时间内，返回false
+        [ "$current_hour" -ge "$RESTRICTED_START_HOUR" ] || [ "$current_hour" -lt "$RESTRICTED_END_HOUR" ]
     fi
 }
 
-# 函数：计算每日GPU使用率
 calculate_daily_usage() {
-    local day_to_calculate=$1
-    local total_seconds_in_day=86400 # 24 * 60 * 60
+    local day_to_calculate="$1"
+    local day_log="$LOG_DIR/gpu_usage_${day_to_calculate}.log"
+    local total_seconds_in_day=86400
+    local usage_intervals=0
 
-    # 从当天的日志文件中 grep 出包含 "GPU in use" 的行，并计算行数
-    local usage_intervals=$(grep "GPU in use" "$LOG_DIR/gpu_usage_${day_to_calculate}.log" | wc -l)
+    if [ -f "$day_log" ]; then
+        usage_intervals=$(grep -c "GPU in use" "$day_log" 2>/dev/null || true)
+    fi
+
     local used_seconds=$((usage_intervals * INTERVAL))
-    local usage_percentage=$(awk "BEGIN {printf \"%.2f\", ($used_seconds / $total_seconds_in_day) * 100}")
+    local usage_percentage
+    usage_percentage=$(awk "BEGIN {printf \"%.2f\", ($used_seconds / $total_seconds_in_day) * 100}")
 
-    echo "---" >> "$SUMMARY_LOG"
-    echo "$(date): Daily GPU usage summary for $day_to_calculate:" | tee -a "$SUMMARY_LOG"
-    echo "  Total GPU usage time: $((used_seconds / 3600)) hours $(( (used_seconds % 3600) / 60 )) minutes $((used_seconds % 60)) seconds" | tee -a "$SUMMARY_LOG"
-    echo "  GPU usage percentage: ${usage_percentage}%" | tee -a "$SUMMARY_LOG"
-    echo "---" >> "$SUMMARY_LOG"
+    {
+        echo "---"
+        echo "$(date '+%F %T'): Daily GPU usage summary for ${day_to_calculate}:"
+        echo "  Total GPU usage time: $((used_seconds / 3600)) hours $(((used_seconds % 3600) / 60)) minutes $((used_seconds % 60)) seconds"
+        echo "  GPU usage percentage: ${usage_percentage}%"
+        echo "---"
+    } | tee -a "$SUMMARY_LOG"
 }
 
-# 主循环
+validate_runtime() {
+    require_command "nvidia-smi"
+    require_command "conda"
+    require_command "python"
+
+    if ! conda env list | grep -q "${CONDA_ENV_PATH}"; then
+        log_message "ERROR: conda environment path '${CONDA_ENV_PATH}' was not found."
+        conda env list | tee -a "$LOG_FILE"
+        exit 1
+    fi
+
+    if ! conda run -p "$CONDA_ENV_PATH" python -c "import torch; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+        log_message "ERROR: unable to import torch with CUDA enabled in conda env '${CONDA_ENV_PATH}'."
+        exit 1
+    fi
+}
+
+start_gpu_burner() {
+    local burner_pid
+    if burner_pid=$(read_burner_pid); then
+        log_message "GPU burner is already running with PID ${burner_pid}."
+        return 0
+    fi
+
+    local burner_path="${SCRIPT_DIR}/${GPU_BURNER_SCRIPT}"
+    if [ ! -f "$burner_path" ]; then
+        log_message "ERROR: burner script not found at ${burner_path}."
+        return 1
+    fi
+
+    log_message "Starting GPU burner on GPU ${LAST_GPU_INDEX} with target utilization ${BURNER_TARGET_UTILIZATION}%."
+
+    nohup env \
+        GPU_BURNER_TARGET_UTILIZATION="$BURNER_TARGET_UTILIZATION" \
+        GPU_BURNER_POLL_SECONDS="$BURNER_POLL_SECONDS" \
+        conda run -p "$CONDA_ENV_PATH" python "$burner_path" "$LAST_GPU_INDEX" "$GPU_BURNER_PID_FILE" \
+        >> "$LOG_DIR/gpu_burner.stdout.log" 2>&1 &
+
+    sleep 3
+
+    if burner_pid=$(read_burner_pid); then
+        log_message "GPU burner started with PID ${burner_pid}."
+        return 0
+    fi
+
+    log_message "ERROR: burner failed to start or did not create a valid PID file."
+    return 1
+}
+
+stop_gpu_burner() {
+    local burner_pid
+    if ! burner_pid=$(read_burner_pid); then
+        return 0
+    fi
+
+    log_message "Stopping GPU burner PID ${burner_pid}."
+    kill "$burner_pid" >/dev/null 2>&1 || true
+
+    for _ in 1 2 3 4 5; do
+        if ! ps -p "$burner_pid" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+
+    if ps -p "$burner_pid" >/dev/null 2>&1; then
+        log_message "WARNING: burner PID ${burner_pid} did not exit after SIGTERM, sending SIGKILL."
+        kill -9 "$burner_pid" >/dev/null 2>&1 || true
+
+        for _ in 1 2 3; do
+            if ! ps -p "$burner_pid" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 1
+        done
+
+        if ps -p "$burner_pid" >/dev/null 2>&1; then
+            log_message "ERROR: burner PID ${burner_pid} is still alive after SIGKILL, GPU memory may not be released."
+        fi
+    fi
+
+    rm -f "$GPU_BURNER_PID_FILE"
+}
+
+cleanup_on_exit() {
+    log_message "Monitor exiting, stopping burner if it is still running."
+    stop_gpu_burner
+}
+
+validate_runtime
+refresh_gpu_metadata || exit 1
+trap cleanup_on_exit EXIT INT TERM
+
 while true; do
-    # 检查日期是否改变，如果改变则计算前一天的使用率并重置
     NEW_DATE=$(date +%Y%m%d)
     if [ "$NEW_DATE" != "$CURRENT_DATE" ]; then
-        echo "$(date): Date changed from $CURRENT_DATE to $NEW_DATE. Calculating daily usage for $CURRENT_DATE." | tee -a "$LOG_FILE"
+        log_message "Date changed from ${CURRENT_DATE} to ${NEW_DATE}, calculating daily usage."
         calculate_daily_usage "$CURRENT_DATE"
-        CURRENT_DATE=$NEW_DATE
-        LOG_FILE="$LOG_DIR/gpu_usage_$(date +%Y%m%d).log"
-        GPU_USED_TODAY_SECONDS=0 # 重置每日统计
+        CURRENT_DATE="$NEW_DATE"
+        LOG_FILE="$LOG_DIR/gpu_usage_${CURRENT_DATE}.log"
     fi
 
-    # 检查是否在限制时间内，如果是则停止GPU占用程序
-    if is_restricted_time; then
-        if [ -f "$GPU_BURNER_PID_FILE" ] && ps -p $(cat "$GPU_BURNER_PID_FILE") > /dev/null; then
-            echo "$(date): Entering restricted time period (${RESTRICTED_START_HOUR}:00-${RESTRICTED_END_HOUR}:00). Stopping GPU burner." | tee -a "$LOG_FILE"
-            stop_gpu_burner
-        fi
+    refresh_gpu_metadata || {
+        sleep "$INTERVAL"
+        continue
+    }
+
+    burner_pid=""
+    if burner_pid=$(read_burner_pid); then
+        :
+    else
+        burner_pid=""
     fi
 
-    # 获取所有GPU的利用率，只取Usage
-    GPU_USAGES=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits)
-    
-    # 记录当前时间到日志
-    echo "$(date):" | tee -a "$LOG_FILE"
+    get_compute_app_lines
+
+    echo "$(date '+%F %T'):" | tee -a "$LOG_FILE"
 
     GPU_IS_USED=false
-    OTHER_PROGRAM_USING_GPU=false # 判断是否有除burner外的其他程序使用GPU
+    EXTERNAL_GPU_USAGE=false
+    EXTERNAL_USAGE_DETAILS=()
+    TARGET_GPU_ACTIVE=false
+    TARGET_GPU_UTILIZATION=0
+    TARGET_GPU_EXTERNAL_PROCESS=false
+    TARGET_GPU_EXTERNAL_MEMORY=0
 
-    # 遍历每张GPU的利用率
-    IFS=$'\n' read -r -d '' -a usage_array <<< "$GPU_USAGES"
-    num_gpus=${#usage_array[@]}
+    declare -A GPU_UUID_TO_INDEX=()
+    for gpu_line in "${GPU_LINES[@]}"; do
+        IFS=',' read -r raw_index raw_uuid raw_name raw_util raw_mem_used raw_mem_total <<< "$gpu_line"
+        gpu_index=$(trim "$raw_index")
+        gpu_uuid=$(trim "$raw_uuid")
+        gpu_name=$(trim "$raw_name")
+        gpu_util=$(trim "$raw_util")
+        gpu_mem_used=$(trim "$raw_mem_used")
+        gpu_mem_total=$(trim "$raw_mem_total")
 
-    for i in "${!usage_array[@]}"; do
-        usage=${usage_array[$i]}
-        echo "  GPU $i Usage: ${usage}%" | tee -a "$LOG_FILE"
-        if [ "$usage" -ne 0 ]; then
+        GPU_UUID_TO_INDEX["$gpu_uuid"]="$gpu_index"
+
+        echo "  GPU ${gpu_index} (${gpu_name}) Usage: ${gpu_util}% | Memory: ${gpu_mem_used} MiB / ${gpu_mem_total} MiB" | tee -a "$LOG_FILE"
+
+        if [ "${gpu_util:-0}" -gt 0 ]; then
             GPU_IS_USED=true
-            # 检查当前GPU是否是burner占用的GPU
-            if [ "$i" -ne "$LAST_GPU_INDEX" ]; then
-                OTHER_PROGRAM_USING_GPU=true
+            if [ "$gpu_index" -eq "$LAST_GPU_INDEX" ]; then
+                TARGET_GPU_ACTIVE=true
+                TARGET_GPU_UTILIZATION="${gpu_util:-0}"
             else
-                # 如果是burner占用的GPU，需要进一步检查是否有其他进程在使用这张卡
-                # nvidia-smi 默认会显示所有进程，可以通过检查进程列表来判断
-                # 暂时简化为：如果最后一张卡使用率不为0，且没有其他卡使用，则认为是burner
-                # 更严谨的判断需要解析 nvidia-smi 的进程列表
-                # 例如：nvidia-smi pmon -c 1 | grep "G\[$LAST_GPU_INDEX\]"
-                # 这里我们假设如果LAST_GPU_INDEX使用率不为0且GPU_BURNER_PID_FILE存在，就是burner
-                if [ -f "$GPU_BURNER_PID_FILE" ] && ps -p $(cat "$GPU_BURNER_PID_FILE") > /dev/null; then
-                     # 如果burner在运行，且当前是burner占用的那张卡，我们认为它没有被“其他程序”占用
-                     : # Do nothing, this is the burner
-                else
-                    OTHER_PROGRAM_USING_GPU=true
-                fi
+                EXTERNAL_GPU_USAGE=true
+                EXTERNAL_USAGE_DETAILS+=("GPU ${gpu_index} utilization is ${gpu_util}%")
             fi
         fi
     done
 
-    # 判断并执行操作
-    if [ "$GPU_IS_USED" = true ]; then
-        echo "  GPU in use by some program(s)." | tee -a "$LOG_FILE"
-        GPU_USED_TODAY_SECONDS=$((GPU_USED_TODAY_SECONDS + INTERVAL))
-        if [ "$OTHER_PROGRAM_USING_GPU" = true ]; then
-            stop_gpu_burner # 有其他程序使用GPU，停止占用程序
+    for app_line in "${APP_LINES[@]}"; do
+        IFS=',' read -r raw_gpu_uuid raw_pid raw_process raw_used_memory <<< "$app_line"
+        app_gpu_uuid=$(trim "$raw_gpu_uuid")
+        app_pid=$(trim "$raw_pid")
+        app_process=$(trim "$raw_process")
+        app_used_memory=$(trim "$raw_used_memory")
+        app_gpu_index="${GPU_UUID_TO_INDEX[$app_gpu_uuid]}"
+
+        if [[ ! "$app_pid" =~ ^[0-9]+$ ]]; then
+            continue
         fi
+
+        if ! ps -p "$app_pid" >/dev/null 2>&1; then
+            continue
+        fi
+
+        GPU_IS_USED=true
+        echo "    Process on GPU ${app_gpu_index}: PID ${app_pid} | ${app_process} | ${app_used_memory} MiB" | tee -a "$LOG_FILE"
+
+        if [ -z "$burner_pid" ] || [ "$app_pid" != "$burner_pid" ]; then
+            EXTERNAL_GPU_USAGE=true
+            EXTERNAL_USAGE_DETAILS+=("GPU ${app_gpu_index} process ${app_process} (PID ${app_pid}, ${app_used_memory} MiB)")
+
+            if [ "$app_gpu_index" = "$LAST_GPU_INDEX" ] && [[ "$app_used_memory" =~ ^[0-9]+$ ]]; then
+                TARGET_GPU_EXTERNAL_PROCESS=true
+                TARGET_GPU_EXTERNAL_MEMORY=$((TARGET_GPU_EXTERNAL_MEMORY + app_used_memory))
+            fi
+        fi
+    done
+
+    if [ "$TARGET_GPU_ACTIVE" = true ] && [ -z "$burner_pid" ]; then
+        EXTERNAL_GPU_USAGE=true
+        EXTERNAL_USAGE_DETAILS+=("target GPU ${LAST_GPU_INDEX} is active while burner is not running")
+    fi
+
+    UTILIZATION_TRIGGERED=false
+    if [ "$EXTERNAL_GPU_USAGE" = true ] && [ "${TARGET_GPU_UTILIZATION:-0}" -ge "$BURNER_STOP_UTILIZATION_THRESHOLD" ]; then
+        UTILIZATION_TRIGGERED=true
+    fi
+
+    MEMORY_TRIGGERED=false
+    if [ "$TARGET_GPU_EXTERNAL_PROCESS" = true ] && [ "${TARGET_GPU_EXTERNAL_MEMORY:-0}" -ge "$BURNER_STOP_MEMORY_THRESHOLD_MIB" ]; then
+        MEMORY_TRIGGERED=true
+    fi
+
+    if is_restricted_time; then
+        echo "  Restricted time window active (${RESTRICTED_START_HOUR}:00-${RESTRICTED_END_HOUR}:00)." | tee -a "$LOG_FILE"
+        stop_gpu_burner
+    elif [ "$UTILIZATION_TRIGGERED" = true ] || [ "$MEMORY_TRIGGERED" = true ]; then
+        if [ "$UTILIZATION_TRIGGERED" = true ]; then
+            echo "  GPU in use by external workload(s), and target GPU ${LAST_GPU_INDEX} reached ${TARGET_GPU_UTILIZATION}% (threshold: ${BURNER_STOP_UTILIZATION_THRESHOLD}%)." | tee -a "$LOG_FILE"
+        fi
+        if [ "$MEMORY_TRIGGERED" = true ]; then
+            echo "  Non-burner process(es) on target GPU ${LAST_GPU_INDEX} hold ${TARGET_GPU_EXTERNAL_MEMORY} MiB (threshold: ${BURNER_STOP_MEMORY_THRESHOLD_MIB} MiB)." | tee -a "$LOG_FILE"
+        fi
+        for detail in "${EXTERNAL_USAGE_DETAILS[@]}"; do
+            echo "    ${detail}" | tee -a "$LOG_FILE"
+        done
+        stop_gpu_burner
+    elif [ "$EXTERNAL_GPU_USAGE" = true ]; then
+        echo "  External workload detected, but target GPU ${LAST_GPU_INDEX} is only at ${TARGET_GPU_UTILIZATION}% (< ${BURNER_STOP_UTILIZATION_THRESHOLD}%). Keeping burner running." | tee -a "$LOG_FILE"
+        for detail in "${EXTERNAL_USAGE_DETAILS[@]}"; do
+            echo "    ${detail}" | tee -a "$LOG_FILE"
+        done
+    elif [ "$GPU_IS_USED" = true ]; then
+        echo "  GPU in use by burner only." | tee -a "$LOG_FILE"
     else
         echo "  No GPU activity detected." | tee -a "$LOG_FILE"
-        stop_gpu_burner
-        
-        # 检查是否在限制时间内
-        if is_restricted_time; then
-            echo "  Currently in restricted time period (${RESTRICTED_START_HOUR}:00-${RESTRICTED_END_HOUR}:00). Skipping GPU burner start." | tee -a "$LOG_FILE"
-        else
-            start_gpu_burner # 没有程序使用GPU且不在限制时间内，启动占用程序
-        fi
+        start_gpu_burner
     fi
 
     echo "-------------------------------------" | tee -a "$LOG_FILE"
-
     sleep "$INTERVAL"
 done

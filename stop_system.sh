@@ -1,62 +1,52 @@
 #!/bin/bash
 
-# GPU监控系统停止工具
-# 用于停止gpu_monitor.sh和gpu_burner.py进程
+LOG_DIR="log"
+PID_FILE="$LOG_DIR/gpu_burner.pid"
 
-echo "🛑 GPU监控系统停止工具"
-echo "================================"
+echo "GPU monitor stop utility"
+echo "========================"
 
-# 颜色定义
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+stop_pid() {
+    local pid="$1"
+    local label="$2"
 
-# 停止GPU监控脚本
-echo -e "${YELLOW}正在查找GPU监控脚本进程...${NC}"
-MONITOR_PIDS=$(pgrep -f "gpu_monitor.sh" | grep -v $$)
-
-if [ -n "$MONITOR_PIDS" ]; then
-    echo -e "${YELLOW}找到GPU监控脚本进程: $(echo $MONITOR_PIDS | tr '\n' ' ')${NC}"
-    kill $MONITOR_PIDS 2>/dev/null
-    sleep 2
-    if ! pgrep -f "gpu_monitor.sh" | grep -v $$ >/dev/null; then
-        echo -e "${GREEN}✓ GPU监控脚本已停止${NC}"
-    else
-        echo -e "${RED}✗ GPU监控脚本停止失败${NC}"
+    if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+        echo "Skipping invalid ${label} PID: ${pid}"
+        return
     fi
-else
-    echo -e "${GREEN}✓ GPU监控脚本未在运行${NC}"
-fi
 
-# 停止GPU占用程序
-echo -e "${YELLOW}正在查找GPU占用程序进程...${NC}"
-BURNER_PIDS=$(pgrep -f "gpu_burner.py" | grep -v $$)
-
-if [ -n "$BURNER_PIDS" ]; then
-    echo -e "${YELLOW}找到GPU占用程序进程: $(echo $BURNER_PIDS | tr '\n' ' ')${NC}"
-    kill $BURNER_PIDS 2>/dev/null
-    sleep 2
-    if ! pgrep -f "gpu_burner.py" | grep -v $$ >/dev/null; then
-        echo -e "${GREEN}✓ GPU占用程序已停止${NC}"
-    else
-        echo -e "${RED}✗ GPU占用程序停止失败${NC}"
+    if ! ps -p "$pid" >/dev/null 2>&1; then
+        echo "${label} PID ${pid} is not running."
+        return
     fi
+
+    echo "Stopping ${label} PID ${pid}..."
+    kill "$pid" >/dev/null 2>&1 || true
+}
+
+monitor_pids=$(pgrep -f "/gpu_monitor.sh" 2>/dev/null || true)
+if [ -n "$monitor_pids" ]; then
+    for pid in $monitor_pids; do
+        stop_pid "$pid" "monitor"
+    done
 else
-    echo -e "${GREEN}✓ GPU占用程序未在运行${NC}"
+    echo "No running gpu_monitor.sh process found."
 fi
 
-# 清理PID文件
-echo -e "${YELLOW}清理PID文件...${NC}"
-if [ -f "log/gpu_burner.pid" ]; then
-    rm -f "log/gpu_burner.pid"
-    echo -e "${GREEN}✓ 已删除 log/gpu_burner.pid${NC}"
+if [ -f "$PID_FILE" ]; then
+    burner_pid=$(tr -d '[:space:]' < "$PID_FILE")
+    stop_pid "$burner_pid" "burner"
+    rm -f "$PID_FILE"
+    echo "Removed ${PID_FILE}."
+else
+    burner_pids=$(pgrep -f "/gpu_burner.py" 2>/dev/null || true)
+    if [ -n "$burner_pids" ]; then
+        for pid in $burner_pids; do
+            stop_pid "$pid" "burner"
+        done
+    else
+        echo "No running gpu_burner.py process found."
+    fi
 fi
 
-echo ""
-echo "================================"
-echo -e "${GREEN}🎉 GPU监控系统已停止! ${NC}"
-echo ""
-echo "如需重新启动，请运行："
-echo "  ./gpu_monitor.sh          # 前台运行"
-echo "  ./gpu_monitor_nohup.sh    # 后台运行"
+echo "Done."

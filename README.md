@@ -1,148 +1,85 @@
-# 全自动服务器GPU占用脚本
+# GPU Monitor
 
-## 📖 项目介绍
+一个面向 Linux + NVIDIA GPU 服务器的自动监控与占用脚本。
 
-这是一个智能的GPU监控和占用脚本，能够自动管理服务器GPU资源的使用情况。
+## 当前核心功能
 
-### 核心功能
-- **智能监控**：每10秒检测一次所有GPU的利用率
-- **自动占用**：当所有GPU利用率均为0%时，自动在最后一张GPU上启动占用程序
-- **资源保护**：占用程序仅使用约1%的GPU算力和466MB显存，对系统影响极小
-- **智能切换**：检测到其他程序使用GPU时，自动停止占用程序
-- **时间限制**：支持设置禁用时间段，避免在特定时段造成GPU使用率异常
-- **使用统计**：每日自动统计GPU使用率并生成报告
+- 每 `5` 秒检测一次所有 GPU 的利用率和显存占用。
+- 当所有 GPU 都空闲时，在最后一张 GPU 上启动占用程序。
+- 占用程序默认面向 `NVIDIA H200` 调优，并基于实时 `nvidia-smi` 反馈闭环逼近 `80%` 的 GPU 算力占用。
+- 自动停止占用程序需要同时满足两个条件：检测到其他进程正在使用 GPU，且目标 GPU 的实时利用率达到 `90%` 阈值。
+- 支持禁用时间段，在指定时段内不会启动占用程序。
+- 每天自动汇总日志，生成 GPU 使用时长和占比报告。
 
-### ⚠️ 重要说明
-**脚本默认在每天18:00-21:00时间段内禁用GPU占用程序，以避免造成GPU使用率100%的假象，然后被开盒。。。**
+## 重要说明
 
-## 🚀 快速开始
+- 监控脚本依赖 `nvidia-smi`、`conda` 和带 CUDA 的 `PyTorch`。
+- “检测到其他程序使用 GPU” 主要基于 `nvidia-smi` 的 GPU 利用率和 compute process 列表。
+- 对于短到小于采样间隔的瞬时负载，或者未出现在 compute process 列表中的特殊图形负载，仍然可能存在极短暂的判断窗口。
+- H200 的 80% 占用是“闭环目标”，实际值会受驱动、功耗墙、矩阵尺寸和其他系统负载影响，脚本会持续按 `nvidia-smi` 反馈调节负载。
+- 当前停机条件按你的要求是“与条件”，这意味着即使检测到其他程序使用 GPU，只要目标卡实时利用率还没到 `90%`，burner 仍会继续运行。
 
-### 环境准备
-1. 确保系统已安装NVIDIA驱动和CUDA
-2. 在`gpu_monitor.sh`中配置你的Conda环境：
+## 配置项
+
+在 `gpu_monitor.sh` 顶部可以调整：
+
 ```bash
-CONDA_ENV_NAME="torch"  # 请替换为你的Conda环境名称
+INTERVAL=5
+CONDA_ENV_NAME="torch"
+RESTRICTED_START_HOUR=18
+RESTRICTED_END_HOUR=21
+BURNER_TARGET_UTILIZATION=80
+BURNER_POLL_SECONDS=2.0
+BURNER_STOP_UTILIZATION_THRESHOLD=90
 ```
 
-### 配置选项
+如果需要进一步调节 burner 行为，也可以通过环境变量覆盖：
 
-#### 禁用时间段配置（可选）
-如需修改禁用时间段，可在`gpu_monitor.sh`中修改以下变量：
 ```bash
-RESTRICTED_START_HOUR=18  # 禁用开始时间（24小时制）
-RESTRICTED_END_HOUR=21    # 禁用结束时间（24小时制）
+GPU_BURNER_MATRIX_SIZE=6144
+GPU_BURNER_STREAMS=2
+GPU_BURNER_WARMUP_STEPS=4
+GPU_BURNER_MAX_CYCLE_STEPS=16
+GPU_BURNER_MAX_THROTTLE_SECONDS=1.5
 ```
 
-## 💻 使用方法
+## 使用方式
 
-### 前台运行
+前台运行：
+
 ```bash
-cd gpu_monitor
 ./gpu_monitor.sh
 ```
 
-### 后台运行
-脚本将在后台运行，输出日志保存至`log/monitor_output.log`：
+后台运行：
+
 ```bash
-cd gpu_monitor
 ./gpu_monitor_nohup.sh
 ```
 
-## 🛑 停止脚本
+停止运行：
 
-### 方法一：使用专用停止脚本（推荐）
 ```bash
-cd gpu_monitor
 ./stop_system.sh
 ```
-这个脚本会自动：
-- 查找并停止GPU监控脚本进程
-- 查找并停止GPU占用程序进程
-- 清理PID文件
-- 提供彩色输出和详细状态信息
 
-### 方法二：前台运行停止
-如果脚本在前台运行，直接按 `Ctrl+C` 即可停止。
-
-### 方法三：后台运行停止
-如果脚本在后台运行，使用以下命令停止：
+手动启动 burner：
 
 ```bash
-# 查找监控脚本进程
-ps aux | grep gpu_monitor.sh
-
-# 停止监控脚本（替换 <PID> 为实际进程ID）
-kill <PID>
-
-# 或者使用更强制的方式
-kill -9 <PID>
-```
-
-### 方法四：停止GPU占用程序
-如果只想停止GPU占用程序而不停止监控脚本：
-
-```bash
-# 查看占用程序进程ID
-cat log/gpu_burner.pid
-
-# 停止占用程序（替换 <PID> 为实际进程ID）
-kill <PID>
-
-# 或者直接删除PID文件，脚本会自动停止占用程序
-rm log/gpu_burner.pid
-```
-
-### 方法五：一键停止所有相关进程
-```bash
-# 停止所有gpu_monitor相关进程
-pkill -f gpu_monitor.sh
-
-# 停止所有gpu_burner相关进程
-pkill -f gpu_burner.py
-```
-
-## 🔧 手动操作
-
-### 手动启动GPU占用程序
-```bash
-cd gpu_monitor
-python gpu_burner.py
-```
-
-### 指定GPU设备
-```bash
-cd gpu_monitor
-python gpu_burner.py <device_id>
-```
-
-### 存储进程号
-```bash
-cd gpu_monitor
 python gpu_burner.py <device_id> <pid_file_path>
 ```
 
-## 📊 日志文件
+## 日志文件
 
-- `log/gpu_usage_YYYYMMDD.log`：每日GPU使用情况详细日志
-- `log/gpu_daily_summary.log`：每日GPU使用率统计报告
-- `log/gpu_burner.pid`：GPU占用程序进程ID文件
-- `log/monitor_output.log`：后台运行时的监控脚本输出日志
+- `log/gpu_usage_YYYYMMDD.log`：每轮监控明细。
+- `log/gpu_daily_summary.log`：每日统计报告。
+- `log/gpu_burner.pid`：占用程序 PID。
+- `log/gpu_burner.stdout.log`：占用程序标准输出和错误输出。
+- `log/monitor_output.log`：后台运行时的主脚本输出。
 
-## 🔍 故障排除
+## 安全与运行建议
 
-### 常见问题
-1. **脚本无法启动**：检查Conda环境名称是否正确
-2. **GPU占用程序无法启动**：确认PyTorch环境已正确安装
-3. **权限问题**：确保脚本具有执行权限 `chmod +x gpu_monitor.sh`
-
-### 查看运行状态
-```bash
-# 查看监控脚本是否运行
-ps aux | grep gpu_monitor.sh
-
-# 查看GPU占用程序是否运行
-ps aux | grep gpu_burner.py
-
-# 查看最新日志
-tail -f log/gpu_usage_$(date +%Y%m%d).log
-```
+- 建议以普通用户运行，不要使用 root。
+- `conda` 环境里只安装运行所需依赖，避免把高权限工具混进同一个环境。
+- 上线前先手动执行一次 `nvidia-smi` 和 `conda run -n <env> python -c "import torch; print(torch.cuda.is_available())"` 做环境确认。
+- 如果是多租户服务器，建议再配合调度系统或权限策略，避免单纯依赖占用脚本作为资源管理手段。
