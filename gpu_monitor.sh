@@ -5,7 +5,8 @@ SUMMARY_LOG="$LOG_DIR/gpu_daily_summary.log"
 INTERVAL=5
 GPU_BURNER_SCRIPT="gpu_burner.py"
 GPU_BURNER_PID_FILE="$LOG_DIR/gpu_burner.pid"
-CONDA_ENV_NAME="/inspire/hdd/project/emotionalcomputing/liujiali-253208120279/DepthNav/.conda_env/geotrain"
+# Changed CONDA_ENV_NAME to CONDA_ENV_PATH to match subsequent variable calls
+CONDA_ENV_PATH="/inspire/hdd/project/emotionalcomputing/liujiali-253208120279/DepthNav/.conda_env/geotrain"
 RESTRICTED_START_HOUR=18
 RESTRICTED_END_HOUR=21
 BURNER_TARGET_UTILIZATION=80
@@ -120,9 +121,9 @@ validate_runtime() {
     require_command "conda"
     require_command "python"
 
-    if ! conda env list | grep -q "${CONDA_ENV_PATH}"; then
+    # Replaced conda env list with a directory check for prefix environments
+    if [ ! -d "${CONDA_ENV_PATH}" ]; then
         log_message "ERROR: conda environment path '${CONDA_ENV_PATH}' was not found."
-        conda env list | tee -a "$LOG_FILE"
         exit 1
     fi
 
